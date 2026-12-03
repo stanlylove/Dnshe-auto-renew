@@ -7,7 +7,7 @@
  * - 将 "never expire" 的域名归为永久域名，不会判定为失败
  * - 通知以「数量」为主体，保证 iOS 通知横幅/折叠状态下也能直接看到数量
  *
- * BoxJs / 持久化 Key：DNSHE_RENEW_ACCOUNTS
+ * BoxJs / 持久化 Key：dnshe_renew_accounts
  * 格式：账户一:APIKey:APISecret;账户二:APIKey:APISecret
  * 可选 argument：
  *   RENEW_WINDOW_DAYS=30   只续期剩余天数 <= 30 的域名（0 / 不填 = 全部尝试）
@@ -41,7 +41,7 @@
  */
 const API_BASE = "https://api005.dnshe.com/index.php?m=domain_hub";
 const PER_PAGE = 200;
-const STORE_KEY = "DNSHE_RENEW_ACCOUNTS";
+const STORE_KEY = "dnshe_renew_accounts";
 
 // ===== 通知与行为参数 =====
 const NOTIFY_TITLE = "DNSHE 域名续期报告";
