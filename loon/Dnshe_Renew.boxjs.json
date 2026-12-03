@@ -9,10 +9,10 @@
     {
       "id": "dnshe.renew.app",
       "name": "DNSHE API",
-      "keys": ["DNSHE_RENEW_ACCOUNTS"],
+      "keys": ["dnshe_renew_accounts"],
       "settings": [
         {
-          "id": "DNSHE_RENEW_ACCOUNTS",
+          "id": "dnshe_renew_accounts",
           "name": "账户列表",
           "val": "",
           "type": "textarea",
