@@ -1,202 +1,279 @@
-import os, sys, time
-import requests
+"""DNSHE 免费域名自动续期（GitHub Actions / 本地 Python）。
+
+判定规则与 loon/DNSHE_Renew.js 保持一致：
+- HTTP 2xx 且 success=true                 -> 续期成功（或永久域名）
+- HTTP 422 + renewal_not_yet_available     -> 未到续期窗口，跳过
+- 其他 HTTP 错误 / 非 JSON / success=false -> 失败，保留状态与错误码
+"""
+
+import os
+import sys
+import time
 from datetime import datetime, timezone
 
+import requests
+
 API_BASE = "https://api005.dnshe.com/index.php?m=domain_hub"
+PER_PAGE = 200
+MAX_PAGES = 50
+LIST_DELAY = 0.3
+RENEW_DELAY = 0.5
+REQUEST_TIMEOUT = 30
+NOT_YET_AVAILABLE = "renewal_not_yet_available"
 
 
-def send_telegram(token, chat_id, text):
-    """发送 Telegram 消息 (HTML 格式)"""
+def configure_stdout():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+class ApiError(Exception):
+    def __init__(self, message, status=0, code=""):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+    def label(self):
+        parts = []
+        if self.code:
+            parts.append(self.code)
+        if self.status:
+            parts.append(f"HTTP {self.status}")
+        return f"{self} ({' / '.join(parts)})" if parts else str(self)
+
+
+def error_text(data):
+    if not isinstance(data, dict):
+        return "未知错误"
+    return str(data.get("message") or data.get("error") or "未知错误")
+
+
+def parse_json(resp):
     try:
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True
-        }
-        r = requests.post(url, json=payload, timeout=15)
-        if r.status_code != 200:
-            print(f"Telegram 发送失败: {r.text}")
-    except Exception as e:
-        print(f"Telegram 异常: {e}")
+        return resp.json()
+    except ValueError:
+        snippet = (resp.text or "").replace("\n", " ").strip()[:120]
+        raise ApiError(f"响应不是合法 JSON: {snippet}", resp.status_code)
 
 
-def send_pushplus(token, title, content):
-    """发送 PushPlus 消息 (HTML 格式)"""
+def request_json(method, endpoint, action, api_key, api_secret, params=None, payload=None):
+    query = {"endpoint": endpoint}
+    if action:
+        query["action"] = action
+    if params:
+        query.update(params)
+    headers = {"X-API-Key": api_key, "X-API-Secret": api_secret}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
     try:
-        url = "https://www.pushplus.plus/send"
-        payload = {
-            "token": token,
-            "title": title,
-            "content": content,
-            "template": "html"
-        }
-        r = requests.post(url, json=payload, timeout=15)
-        if r.status_code != 200:
-            print(f"PushPlus 发送失败: {r.text}")
-    except Exception as e:
-        print(f"PushPlus 异常: {e}")
+        resp = requests.request(
+            method,
+            API_BASE,
+            headers=headers,
+            params=query,
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise ApiError(f"请求异常: {exc}")
+    except Exception as exc:
+        raise ApiError(f"请求异常: {exc}")
+
+    data = parse_json(resp)
+    if not isinstance(data, dict):
+        raise ApiError("响应不是 JSON 对象", resp.status_code)
+    if resp.status_code >= 400 or data.get("success") is not True:
+        raise ApiError(
+            error_text(data),
+            resp.status_code,
+            str(data.get("error_code") or data.get("code") or ""),
+        )
+    return data
 
 
 def get_all_subdomains(api_key, api_secret):
-    """获取账户下全部子域名（处理分页）"""
-    headers = {
-        "X-API-Key": api_key,
-        "X-API-Secret": api_secret
-    }
+    """按官方推荐的 cursor_id 游标分页获取全部子域名。"""
     subdomains = []
-    page = 1
-    per_page = 500
-    while True:
-        params = {
-            "endpoint": "subdomains",
-            "action": "list",
-            "page": page,
-            "per_page": per_page,
-            "include_total": "false"
-        }
+    cursor_id = 0
+    fields = "id,subdomain,rootdomain,full_domain,status,expires_at,never_expires"
+    for _ in range(1, MAX_PAGES + 1):
+        data = request_json(
+            "GET",
+            "subdomains",
+            "list",
+            api_key,
+            api_secret,
+            params={
+                "cursor_id": cursor_id,
+                "per_page": PER_PAGE,
+                "fields": fields,
+            },
+        )
+        items = data.get("subdomains")
+        if not isinstance(items, list):
+            raise ApiError("列表响应缺少 subdomains 数组")
+        subdomains.extend(items)
+
+        pagination = data.get("pagination")
+        if not isinstance(pagination, dict):
+            if len(items) < PER_PAGE:
+                break
+            raise ApiError("列表响应缺少分页信息，无法确认是否还有下一页")
+        if pagination.get("has_more") is not True:
+            break
+        next_cursor = pagination.get("next_cursor_id")
         try:
-            r = requests.get(API_BASE, headers=headers, params=params, timeout=30)
-            data = r.json()
-        except Exception as e:
-            print(f"获取域名列表失败 (page={page}): {e}")
-            break
-        if not data.get("success"):
-            print(f"API 错误: {data.get('message', '')}")
-            break
-        subdomains.extend(data.get("subdomains", []))
-        pagination = data.get("pagination", {})
-        if not pagination.get("has_more"):
-            break
-        page += 1
-        time.sleep(0.3)
+            cursor_id = int(next_cursor)
+        except (TypeError, ValueError):
+            raise ApiError("分页响应缺少有效的 next_cursor_id")
+        time.sleep(LIST_DELAY)
+    else:
+        raise ApiError(f"分页超过 {MAX_PAGES} 页，已中止")
     return subdomains
 
 
+def is_never_expiring(item):
+    value = item.get("never_expires")
+    if value in (1, True, "1", "true"):
+        return True
+    expires_at = str(item.get("expires_at") or "")
+    return expires_at.startswith("2999-")
+
+
+def full_domain_of(item):
+    name = item.get("full_domain")
+    if name:
+        return str(name)
+    subdomain = item.get("subdomain") or ""
+    rootdomain = item.get("rootdomain") or ""
+    return f"{subdomain}.{rootdomain}".strip(".")
+
+
 def process_account(account):
-    """处理单个账户，返回包含结果的字典"""
     name = account["name"]
-    api_key = account["api_key"]
-    api_secret = account["api_secret"]
     results = {
         "name": name,
         "total": 0,
         "success": [],
         "skipped": [],
-        "permanent": [],   # 新增：永久域名（无需续期）
-        "failed": []
+        "permanent": [],
+        "failed": [],
     }
-
     print(f"\n处理账户: {name}")
-    subdomains = get_all_subdomains(api_key, api_secret)
-    if not subdomains:
-        print("  未获取到任何域名，可能 API 密钥错误")
+
+    try:
+        subdomains = get_all_subdomains(account["api_key"], account["api_secret"])
+    except ApiError as exc:
+        results["failed"].append({"domain": "账户级错误", "error": exc.label()})
         return results
 
     results["total"] = len(subdomains)
-    headers = {
-        "X-API-Key": api_key,
-        "X-API-Secret": api_secret,
-        "Content-Type": "application/json"
-    }
+    if not subdomains:
+        print("  账户下没有子域名")
+        return results
 
-    for sub in subdomains:
-        sub_id = sub["id"]
-        full_domain = sub.get("full_domain") or f"{sub['subdomain']}.{sub['rootdomain']}"
-        try:
-            renew_params = {
-                "endpoint": "subdomains",
-                "action": "renew"
-            }
-            resp = requests.post(
-                API_BASE,
-                headers=headers,
-                params=renew_params,
-                json={"subdomain_id": sub_id},
-                timeout=30
-            )
-            data = resp.json()
-        except Exception as e:
-            results["failed"].append({
-                "domain": full_domain,
-                "error": f"请求异常: {str(e)}"
-            })
+    for item in subdomains:
+        if not isinstance(item, dict) or item.get("id") is None:
+            results["failed"].append({"domain": "未知域名", "error": "列表项缺少 id"})
             continue
 
-        if data.get("success"):
-            # 续期成功
-            prev = data.get("previous_expires_at", "?")
-            new = data.get("new_expires_at", "?")
-            # 额外检查：若 new_expires_at 为 "never" 等特殊值，也可视为永久（但正式API通常返回成功+常规时间）
-            results["success"].append({
-                "domain": full_domain,
-                "prev": prev,
-                "new": new
-            })
-        else:
-            message = data.get("message", "")
-            error_code = data.get("error_code", "")
+        domain = full_domain_of(item) or f"id={item.get('id')}"
+        if item.get("status") != "active":
+            results["skipped"].append(
+                {
+                    "domain": domain,
+                    "prev": item.get("expires_at") or "未知",
+                    "reason": f"状态为 {item.get('status') or '未知'}，不发起续期",
+                }
+            )
+            continue
+        if is_never_expiring(item):
+            results["permanent"].append({"domain": domain, "message": "永久域名"})
+            continue
 
-            # 🔥 判定是否“永不过期”
-            if "subdomain is set to never expire" in message.lower():
-                results["permanent"].append({
-                    "domain": full_domain,
-                    "message": message
-                })
-            elif error_code == "renewal_not_yet_available":
-                # 尚未到续期窗口
-                prev = data.get("details", {}).get("expires_at", "?")
-                results["skipped"].append({
-                    "domain": full_domain,
-                    "prev": prev,
-                    "reason": message
-                })
+        try:
+            data = request_json(
+                "POST",
+                "subdomains",
+                "renew",
+                account["api_key"],
+                account["api_secret"],
+                payload={"subdomain_id": item["id"]},
+            )
+        except ApiError as exc:
+            if exc.status == 422 and exc.code == NOT_YET_AVAILABLE:
+                results["skipped"].append(
+                    {
+                        "domain": domain,
+                        "prev": item.get("expires_at") or "未知",
+                        "reason": "未到续期窗口",
+                    }
+                )
             else:
-                results["failed"].append({
-                    "domain": full_domain,
-                    "error": message
-                })
-        time.sleep(0.5)   # 遵守速率限制
+                results["failed"].append({"domain": domain, "error": exc.label()})
+            time.sleep(RENEW_DELAY)
+            continue
+
+        if is_never_expiring(data):
+            results["permanent"].append({"domain": domain, "message": "永久域名"})
+        else:
+            results["success"].append(
+                {
+                    "domain": domain,
+                    "prev": data.get("previous_expires_at") or item.get("expires_at") or "未知",
+                    "new": data.get("new_expires_at") or "未知",
+                }
+            )
+        time.sleep(RENEW_DELAY)
 
     return results
 
 
+def escape_html(value):
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def build_report(all_results):
-    """生成 HTML 格式的续期报告"""
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [f"<b>📅 DNSHE 自动续期报告 - {now_str}</b>\n"]
     for res in all_results:
-        total = res["total"]
-        succ = len(res["success"])
-        skip = len(res["skipped"])
-        perm = len(res["permanent"])
-        fail = len(res["failed"])
-        lines.append(f"🔹 <b>账户：{res['name']}</b>")
+        lines.append(f"🔹 <b>账户：{escape_html(res['name'])}</b>")
         lines.append(
-            f"   总域名：{total} | ✅续期成功：{succ} | ⏭️跳过：{skip} | ♾️永久：{perm} | ❌失败：{fail}\n"
+            f"   总域名：{res['total']} | ✅续期成功：{len(res['success'])}"
+            f" | ⏭️跳过：{len(res['skipped'])} | ♾️永久：{len(res['permanent'])}"
+            f" | ❌失败：{len(res['failed'])}\n"
         )
-        for s in res["success"]:
-            lines.append(f"   ✅ <code>{s['domain']}</code>")
-            lines.append(f"      到期时间：{s['prev']} → {s['new']}")
-        for s in res["skipped"]:
-            lines.append(f"   ⏭️ <code>{s['domain']}</code>")
-            lines.append(f"      尚未到续期窗口（当前到期：{s['prev']}）")
-        for p in res["permanent"]:
-            lines.append(f"   ♾️ <code>{p['domain']}</code>")
-            lines.append(f"      永久域名（无需续期）")
-        for f in res["failed"]:
-            lines.append(f"   ❌ <code>{f['domain']}</code>")
-            lines.append(f"      续期失败：{f['error']}")
+        for item in res["success"]:
+            lines.append(f"   ✅ <code>{escape_html(item['domain'])}</code>")
+            lines.append(
+                f"      到期时间：{escape_html(item['prev'])} → {escape_html(item['new'])}"
+            )
+        for item in res["skipped"]:
+            lines.append(f"   ⏭️ <code>{escape_html(item['domain'])}</code>")
+            lines.append(
+                f"      {escape_html(item['reason'])}（当前到期：{escape_html(item['prev'])}）"
+            )
+        for item in res["permanent"]:
+            lines.append(f"   ♾️ <code>{escape_html(item['domain'])}</code>")
+            lines.append("      永久域名（无需续期）")
+        for item in res["failed"]:
+            lines.append(f"   ❌ <code>{escape_html(item['domain'])}</code>")
+            lines.append(f"      续期失败：{escape_html(item['error'])}")
         lines.append("")
     return "\n".join(lines)
 
 
 def parse_accounts(raw):
-    """
-    解析简化格式：名称:API_KEY:API_SECRET
-    多个账户用英文分号 ; 分隔
-    """
     accounts = []
     if not raw:
         return accounts
@@ -204,50 +281,79 @@ def parse_accounts(raw):
         part = part.strip()
         if not part:
             continue
-        try:
-            name, key, secret = part.split(":", 2)
-            accounts.append({
-                "name": name.strip(),
-                "api_key": key.strip(),
-                "api_secret": secret.strip()
-            })
-        except ValueError:
-            print(f"跳过格式不正确的账户配置: {part}")
+        fields = part.split(":", 2)
+        if len(fields) != 3 or not all(field.strip() for field in fields):
+            print("跳过格式不正确的账户配置（应为 名称:API_KEY:API_SECRET）")
+            continue
+        name, key, secret = (field.strip() for field in fields)
+        accounts.append({"name": name, "api_key": key, "api_secret": secret})
     return accounts
 
 
+def send_telegram(token, chat_id, text):
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            print(f"Telegram 发送失败: HTTP {resp.status_code} {resp.text[:200]}")
+    except requests.RequestException as exc:
+        print(f"Telegram 异常: {exc}")
+
+
+def send_pushplus(token, title, content):
+    try:
+        resp = requests.post(
+            "https://www.pushplus.plus/send",
+            json={"token": token, "title": title, "content": content, "template": "html"},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            print(f"PushPlus 发送失败: HTTP {resp.status_code} {resp.text[:200]}")
+    except requests.RequestException as exc:
+        print(f"PushPlus 异常: {exc}")
+
+
 def main():
+    configure_stdout()
     raw = os.environ.get("DNSHE_ACCOUNTS", "")
-    if not raw:
+    if not raw.strip():
         print("未配置 DNSHE_ACCOUNTS，退出")
-        sys.exit(1)
+        return 1
 
     accounts = parse_accounts(raw)
     if not accounts:
         print("没有有效的账户配置，退出")
-        sys.exit(1)
+        return 1
 
     all_results = []
-    for acc in accounts:
+    for account in accounts:
         try:
-            res = process_account(acc)
-            all_results.append(res)
-        except Exception as e:
-            print(f"处理账户 {acc.get('name', 'Unknown')} 出错: {e}")
-            all_results.append({
-                "name": acc.get("name", "Unknown"),
-                "total": 0,
-                "success": [],
-                "skipped": [],
-                "permanent": [],
-                "failed": [{"domain": "N/A", "error": str(e)}]
-            })
+            all_results.append(process_account(account))
+        except Exception as exc:  # 单账户异常不能中断其他账户
+            print(f"处理账户 {account['name']} 出错: {exc}")
+            all_results.append(
+                {
+                    "name": account["name"],
+                    "total": 0,
+                    "success": [],
+                    "skipped": [],
+                    "permanent": [],
+                    "failed": [{"domain": "账户级错误", "error": str(exc)}],
+                }
+            )
 
     report = build_report(all_results)
     print("========== 报告 ==========")
     print(report)
 
-    # 发送通知
     telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     telegram_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     pushplus_token = os.environ.get("PUSHPLUS_TOKEN", "").strip()
@@ -255,12 +361,16 @@ def main():
     if telegram_token and telegram_chat:
         print("发送 Telegram 通知...")
         send_telegram(telegram_token, telegram_chat, report)
-
     if pushplus_token:
         print("发送 PushPlus 通知...")
-        title = f"DNSHE 续期报告 {datetime.now().strftime('%Y-%m-%d')}"
-        send_pushplus(pushplus_token, title, report)
+        send_pushplus(
+            pushplus_token,
+            f"DNSHE 续期报告 {datetime.now().strftime('%Y-%m-%d')}",
+            report,
+        )
+
+    return 1 if any(res["failed"] for res in all_results) else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
