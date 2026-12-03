@@ -2,7 +2,7 @@ name: DNSHE Auto Renew
 
 on:
   schedule:
-    - cron: '0 0 1 * *'   # 每月1日 UTC 0:00
+    - cron: '0 0 1 * *'   # 每月 1 日 UTC 00:00
   workflow_dispatch:
 
 jobs:
@@ -19,6 +19,9 @@ jobs:
 
       - name: Install dependencies
         run: pip install requests
+
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -p "test_*.py"
 
       - name: Run renew script
         env:
