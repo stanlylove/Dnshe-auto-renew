@@ -30,6 +30,14 @@
  * 3. 旧代码在配置错误分支调用 $done() 后仍继续执行，会触发第二次 $done()；
  *    官方要求「每次脚本执行只应调用一次 $done()」，现用 shutdown() 统一收口。
  * 4. console.log 改为单参数字符串形式（官方：一次调用只处理一个主参数）。
+ * 5. DNSHE 文档要求续期接口使用 HTTP 状态区分失败：422 且
+ *    error_code=renewal_not_yet_available 是「未到续期窗口」，
+ *    不是 ❌ 续签错误；403/402/404 才是真正的失败。
+ * 6. 列表接口改用官方推荐的 cursor_id 分页，并显式请求续期窗口所需字段。
+ * 7. 兼容 Loon 回调 status 可能是数字、字符串或响应对象的情况。
+ * 8. 非 2xx 时 Loon 可能同时给出 error 与响应体；只要响应体存在就继续解析，
+ *    否则合法 422 会被误报成「请求异常」。
+ * 9. 永久域名与「非 active」域名在续期前直接归类，不再请求上游。
  */
 const API_BASE = "https://api005.dnshe.com/index.php?m=domain_hub";
 const PER_PAGE = 200;
@@ -40,6 +48,7 @@ const NOTIFY_TITLE = "DNSHE 域名续期报告";
 const NOTIFY_MAX_LEN = 800;           // 开启详情时单条通知正文上限，超出自动分段
 const MAX_PAGES = 50;                 // 分页保护，防止异常 has_more 造成死循环
 const DEFAULT_RENEW_WINDOW_DAYS = 0;  // 0 = 不做窗口过滤，全部尝试续期
+const RENEW_NOT_YET_AVAILABLE = "renewal_not_yet_available";
 let NOTIFY_DETAIL = false;            // 默认只推数量；true 时附带域名列表
 
 // 状态图标：✅ 已续期 / ♾️ 永久域名 / ⏳ 暂时不用续期 / ❌ 失败
@@ -165,7 +174,8 @@ if (configInvalid) {
     log("账户解析失败: " + reason);
     notify("DNSHE续期配置错误", reason, "请到 BoxJs 填写 " + STORE_KEY + "，或设置脚本 argument。");
     shutdown(); // 统一收口，避免继续走到主流程造成第二次 $done()
-} else {
+}
+if (!configInvalid) {
     log("解析到 " + accounts.length + " 个账户: " + accounts.map(function (a) { return a.name; }).join(", "));
 }
 
@@ -195,6 +205,56 @@ function errorText(json) {
     return String(json.message || json.error || "未知错误");
 }
 
+function errorDetail(json, status) {
+    const code = json && typeof json === "object" ? (json.error_code || json.code) : "";
+    return errorText(json) +
+        (code ? " [" + code + "]" : "") +
+        (status ? " (HTTP " + status + ")" : "");
+}
+
+function isNeverExpiring(item) {
+    if (!item || typeof item !== "object") return false;
+    const flag = item.never_expires;
+    if (flag === 1 || flag === true || flag === "1" || flag === "true") return true;
+    if (/^2999-/.test(String(item.expires_at || ""))) return true;
+    return /never\s*expire/i.test(String(item.message || ""));
+}
+
+function responseStatus(resp) {
+    if (!resp) return 0;
+    if (typeof resp.status === "number" && resp.status > 0) return resp.status;
+    if (typeof resp.status === "string" && /^\d+$/.test(resp.status)) return Number(resp.status);
+    if (typeof resp.statusCode === "number" && resp.statusCode > 0) return resp.statusCode;
+    if (typeof resp.statusCode === "string" && /^\d+$/.test(resp.statusCode)) return Number(resp.statusCode);
+    if (resp.response && typeof resp.response.status !== "undefined") return responseStatus(resp.response);
+    return 0;
+}
+
+function responseBody(resp, body) {
+    if (typeof body !== "undefined" && body !== null && String(body) !== "") return body;
+    if (resp && typeof resp.body !== "undefined" && resp.body !== null) return resp.body;
+    if (resp && resp.response && typeof resp.response.body !== "undefined") return resp.response.body;
+    return "";
+}
+
+// Loon 在非 2xx 时可能同时给出 error 与响应体；只要拿到了响应体就继续分类，
+// 否则 HTTP 422「未到续期窗口」会被误报成请求异常。
+function handleHttpResult(err, resp, body, resolve, reject) {
+    const text = toText(responseBody(resp, body));
+    if (text.trim() === "") {
+        const message = err ? String(err && err.message ? err.message : err) : "空响应";
+        return reject(new Error(message));
+    }
+    try {
+        resolve({
+            status: responseStatus(resp),
+            data: parseJson(text)
+        });
+    } catch (e) {
+        reject(e);
+    }
+}
+
 function sendRequest(method, endpoint, action, data, key, secret) {
     const url = API_BASE + "&endpoint=" + endpoint + "&action=" + action;
     const params = {
@@ -214,16 +274,8 @@ function sendRequest(method, endpoint, action, data, key, secret) {
     }
     return new Promise(function (resolve, reject) {
         $httpClient[method.toLowerCase()](params, function (err, resp, body) {
-            if (err) {
-                log("  HTTP错误: " + (err && err.message ? err.message : err));
-                return reject(new Error(String(err && err.message ? err.message : err)));
-            }
-            try {
-                resolve(parseJson(body));
-            } catch (e) {
-                log("  " + e.message);
-                reject(e);
-            }
+            if (err) log("  HTTP错误: " + String(err && err.message ? err.message : err));
+            handleHttpResult(err, resp, body, resolve, reject);
         });
     });
 }
@@ -231,42 +283,47 @@ function sendRequest(method, endpoint, action, data, key, secret) {
 // ========== 3. 获取所有子域名（分页） ==========
 async function getAllSubdomains(key, secret) {
     let all = [];
-    let page = 1;
-    while (page <= MAX_PAGES) {
-        const url = API_BASE + "&endpoint=subdomains&action=list&page=" + page + "&per_page=" + PER_PAGE;
-        log("  获取子域名列表 第" + page + "页...");
+    let cursorId = 0;
+    let pageCount = 0;
+    while (pageCount < MAX_PAGES) {
+        pageCount++;
+        const fields = "id,subdomain,rootdomain,full_domain,status,expires_at,never_expires";
+        const url = API_BASE + "&endpoint=subdomains&action=list&cursor_id=" + cursorId +
+            "&per_page=" + PER_PAGE + "&fields=" + fields;
+        log("  获取子域名列表 第" + pageCount + "页...");
         const json = await new Promise(function (resolve, reject) {
             $httpClient.get({
                 url: url,
                 headers: { "X-API-Key": key, "X-API-Secret": secret },
                 timeout: 15000
             }, function (err, resp, body) {
-                if (err) return reject(new Error(String(err && err.message ? err.message : err)));
-                try {
-                    resolve(parseJson(body));
-                } catch (e) {
-                    reject(e);
-                }
+                handleHttpResult(err, resp, body, resolve, reject);
             });
         });
 
-        if (!json || json.success !== true) {
-            throw new Error("获取列表失败: " + errorText(json));
+        if (!json || !json.data || json.data.success !== true) {
+            throw new Error("获取列表失败: " + errorDetail(json && json.data, json && json.status));
         }
 
-        const list = Array.isArray(json.subdomains) ? json.subdomains : [];
+        const payload = json.data;
+        const list = Array.isArray(payload.subdomains) ? payload.subdomains : [];
         all = all.concat(list);
-        log("  第" + page + "页获取到 " + list.length + " 个域名");
-
-        // 优先使用 pagination.has_more，其次兼容 count，避免重复请求同一页
+        log("  第" + pageCount + "页获取到 " + list.length + " 个域名");
         let hasMore = false;
-        if (json.pagination && typeof json.pagination === "object") {
-            hasMore = json.pagination.has_more === true;
+        if (payload.pagination && typeof payload.pagination === "object") {
+            hasMore = payload.pagination.has_more === true;
+            if (hasMore) {
+                const nextCursor = payload.pagination.next_cursor_id;
+                if (nextCursor === null || typeof nextCursor === "undefined" || isNaN(Number(nextCursor))) {
+                    throw new Error("获取列表失败: 分页响应缺少 next_cursor_id");
+                }
+                cursorId = Number(nextCursor);
+            }
         } else {
             hasMore = list.length >= PER_PAGE;
         }
+
         if (!hasMore) break;
-        page++;
         await new Promise(function (r) { setTimeout(r, 300); });
     }
     log("  总共获取到 " + all.length + " 个域名");
@@ -305,8 +362,36 @@ async function processAccount(acc) {
 
     try {
         const subs = await getAllSubdomains(acc.key, acc.secret);
-        const active = subs.filter(function (d) { return d && d.status === "active"; });
-        log("  活跃域名: " + active.length);
+        const seen = {};
+        const active = [];
+        subs.forEach(function (sub) {
+            if (!sub || typeof sub !== "object" || sub.id === null || typeof sub.id === "undefined") {
+                result.failed.push("列表项缺少 id");
+                result.summary.failed++;
+                return;
+            }
+            const key = String(sub.id);
+            if (seen[key]) return;
+            seen[key] = true;
+
+            const domain = sub.full_domain || (String(sub.subdomain || "") + "." + String(sub.rootdomain || "")).replace(/^\.+|\.+$/g, "");
+            if (sub.status !== "active") {
+                const note = (domain || ("id=" + sub.id)) + " (状态为 " + (sub.status || "未知") + "，不发起续期)";
+                log("    " + ICON_SKIPPED + " " + note);
+                result.skipped.push(note);
+                result.summary.skipped++;
+                return;
+            }
+            if (isNeverExpiring(sub)) {
+                const note = (domain || ("id=" + sub.id)) + " (永久域名)";
+                log("    " + ICON_PERMANENT + " " + note);
+                result.permanent.push(note);
+                result.summary.permanent++;
+                return;
+            }
+            active.push(sub);
+        });
+        log("  待续期域名: " + active.length);
 
         for (const sub of active) {
             const domain = sub.full_domain || (sub.subdomain + "." + sub.rootdomain);
@@ -322,34 +407,35 @@ async function processAccount(acc) {
 
             try {
                 const res = await sendRequest("POST", "subdomains", "renew", { subdomain_id: sub.id }, acc.key, acc.secret);
-                const isNever = res && (res.never_expires === 1 || res.never_expires === true ||
-                    /never\s*expire/i.test(String(res.message || "")));
+                const payload = res && res.data ? res.data : null;
+                const isNever = isNeverExpiring(payload);
 
-                if (res && res.success === true) {
+                if (payload && payload.success === true) {
                     if (isNever) {
                         const note = domain + " (永久域名)";
                         log("    " + ICON_PERMANENT + " 永久域名: " + note);
                         result.permanent.push(note);
                         result.summary.permanent++;
                     } else {
-                        const note = domain + " → 续期至 " + (res.new_expires_at || "未知");
+                        const note = domain + " → 续期至 " + (payload.new_expires_at || "未知");
                         log("    " + ICON_SUCCESS + " " + note);
                         result.success.push(note);
                         result.summary.success++;
                     }
+                } else if (res.status === 422 && payload &&
+                    (payload.error_code === RENEW_NOT_YET_AVAILABLE || payload.code === RENEW_NOT_YET_AVAILABLE)) {
+                    const note = domain + " (未到续期窗口)";
+                    log("    " + ICON_SKIPPED + " 暂时不用续期: " + note);
+                    result.skipped.push(note);
+                    result.summary.skipped++;
                 } else if (isNever) {
                     // 防御性处理：失败响应里也可能暗示永久域名
                     const note = domain + " (永久域名)";
                     log("    " + ICON_PERMANENT + " 永久域名: " + note);
                     result.permanent.push(note);
                     result.summary.permanent++;
-                } else if (res && res.error_code === "renewal_not_yet_available") {
-                    const note = domain + " (未到续期窗口)";
-                    log("    " + ICON_SKIPPED + " 暂时不用续期: " + note);
-                    result.skipped.push(note);
-                    result.summary.skipped++;
                 } else {
-                    const msg = errorText(res);
+                    const msg = errorDetail(payload, res.status);
                     log("    " + ICON_FAILED + " 失败: " + domain + " - " + msg);
                     result.failed.push(domain + ": " + msg);
                     result.summary.failed++;
