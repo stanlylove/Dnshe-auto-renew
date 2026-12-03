@@ -16,8 +16,8 @@
           "name": "账户列表",
           "val": "",
           "type": "textarea",
-          "placeholder": "账户一:APIKey:APISecret;账户二:APIKey2:APISecret2",
-          "desc": "多个账户用英文分号 ; 分隔，每账户格式为 名称:Key:Secret;永久域名将被标记为 ♾️ 且不算失败。"
+          "placeholder": "账户一:APIKey:APISecret;账户二:APIKey2:YOUR_SECOND_SECRET",
+          "desc": "多个账户用英文分号 ; 分隔，每账户格式为 名称:Key:Secret；永久域名会被标记为 ♾️ 且不算失败。"
         }
       ],
       "author": "@Stanlylove",
@@ -27,7 +27,6 @@
         "https://my.dnshe.com/favicon.ico",
         "https://www.dnshe.com/logo1.png"
       ]
-     
     }
   ]
 }
